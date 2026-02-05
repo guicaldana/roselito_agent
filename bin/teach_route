@@ -1,0 +1,128 @@
+#!/usr/bin/env python
+
+# Copyright (C) 2025 Helio Perroni Filho (xperroni@gmail.com)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#         http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+r'''Record route waypoints for later replay.
+
+    Author: Helio Perroni Filho
+'''
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
+
+# Importamos as mensagens e serviços com nomes claros para evitar confusão
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Path as NavPath
+from std_srvs.srv import Trigger
+
+from roselito_agent import InitNode
+
+class TeachRoute(InitNode):
+    def __init__(self):
+        # Inicializa a InitNode (que já configura parâmetros e TF2)
+        super().__init__('teach_route')
+        
+        # Usamos NavPath para não confundir com o Path de arquivos
+        self.__route = NavPath()
+        self.__route.header.frame_id = self._global_frame
+        
+        # Publicador da rota atual (Transient Local para que quem abrir o RViz depois veja a rota)
+        self.__pub_route = self.create_publisher(
+            NavPath, 
+            '~/route', 
+            QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                history=HistoryPolicy.KEEP_LAST
+            )
+        )
+        
+        # Serviços - Referenciando Trigger corretamente
+        self.create_service(Trigger, '~/push', self.__callback_push)
+        self.create_service(Trigger, '~/pop', self.__callback_pop)
+        self.create_service(Trigger, '~/save', self.__callback_save)
+        
+        self.get_logger().info(f'Modo Ensino Ativo. Gravando em: {self._save_path}')
+
+    def __callback_push(self, request, response):
+        # Usamos o método da classe pai (InitNode)
+        transform = self.get_robot_pose()
+        
+        if transform is None:
+            response.success = False
+            response.message = "Falha: TF não disponível (O robô sabe onde está?)"
+            return response
+
+        # Criando a Pose
+        pose = PoseStamped()
+        pose.header.stamp = self.get_clock().now().to_msg()
+        pose.header.frame_id = self._global_frame
+        
+        # Copiando translação e rotação do TF
+        pose.pose.position.x = transform.translation.x
+        pose.pose.position.y = transform.translation.y
+        pose.pose.position.z = transform.translation.z
+        pose.pose.orientation = transform.rotation
+
+        self.__route.poses.append(pose)
+        self.__route.header.stamp = pose.header.stamp
+        
+        self.__pub_route.publish(self.__route)
+        
+        response.success = True
+        response.message = f"Waypoint {len(self.__route.poses)} adicionado com sucesso."
+        return response
+
+    def __callback_pop(self, request, response):
+        if self.__route.poses:
+            self.__route.poses.pop()
+            self.__route.header.stamp = self.get_clock().now().to_msg()
+            self.__pub_route.publish(self.__route)
+            response.success = True
+            response.message = "Último waypoint removido."
+        else:
+            response.success = False
+            response.message = "A rota já está vazia."
+        return response
+
+    def __callback_save(self, request, response):
+        try:
+            # Salvando no caminho definido pela InitNode
+            with open(self._save_path, 'w') as f:
+                # O repr() é essencial para que o ReplayRoute consiga dar eval() depois
+                f.write(f'{repr(self.__route)}\n')
+            
+            response.success = True
+            response.message = f"Rota salva com sucesso em: {self._save_path}"
+        except Exception as e:
+            response.success = False
+            response.message = f"Erro ao salvar arquivo: {str(e)}"
+        
+        return response
+
+def main():
+    rclpy.init()
+    node = TeachRoute()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()

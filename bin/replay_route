@@ -1,0 +1,113 @@
+#!/usr/bin/env python
+
+r'''Replay route waypoints from a file.
+'''
+
+
+import rclpy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
+
+# We need to do these imports in this specific way for the parsing of the nav_msgs.msg.Path message to work.
+import builtin_interfaces.msg
+import geometry_msgs.msg
+import nav_msgs.msg
+import std_msgs.msg
+import math
+
+from tf2_ros import TransformException
+from tf2_ros.buffer import Buffer
+from tf2_ros.transform_listener import TransformListener
+
+from copy import deepcopy
+from sys import exit
+
+
+class ReplayRoute(rclpy.node.Node):
+    r'''Replay a route file.
+    '''
+    def __init__(self):
+        r'''Create a new route replayer node.
+        '''
+        super().__init__('replay_route')
+        self.declare_parameter('frequency', 20.0)
+        self.declare_parameter('global_frame', 'map')
+        self.declare_parameter('robot_base_frame', 'base_footprint')
+        self.declare_parameter('path', 'route.pon')
+        self.declare_parameter('goal_threshold', 0.5)
+        
+        self.__current_index = 0
+
+        self.__global_frame = self.get_parameter('global_frame').value
+        self.__robot_frame = self.get_parameter('robot_base_frame').value
+
+        self.__buffer = Buffer()
+        self.__listener = TransformListener(self.__buffer, self)
+
+        # Parse a nav_msgs.msg.Path message from file.
+        path = self.get_parameter('path').value
+        self.__route = eval(''.join(line.strip() for line in open(path)))
+
+        self.__pub_goal = self.create_publisher(geometry_msgs.msg.PoseStamped, '/goal_pose', 1)
+
+        period = 1.0 / self.get_parameter('frequency').value
+        self.__timer = self.create_timer(period, self.__callback)
+
+    def __callback(self):
+        # PASSO 5: Verificar se terminamos
+        if self.__current_index >= len(self.__route.poses):
+            self.get_logger().info('Fim da rota alcançado!')
+            self.__timer.cancel()
+            exit() 
+            return
+
+        # PASSO 1: Selecionar pose atual
+        target_pose = self.__route.poses[self.__current_index]
+
+        # PASSO 3: Onde o robô está agora?
+        try:
+            # Pega a transformação mais recente disponível
+            t = self.__buffer.lookup_transform(
+                self.__global_frame,
+                self.__robot_frame,
+                rclpy.time.Time())
+            
+            # Posição do robô
+            rx = t.transform.translation.x
+            ry = t.transform.translation.y
+            
+            # Posição do objetivo
+            gx = target_pose.pose.position.x
+            gy = target_pose.pose.position.y
+
+            # PASSO 4: Verificar distância
+            dist = math.hypot(gx - rx, gy - ry)
+            
+            if dist < 0.5: # 0.5 metros de tolerância
+                self.get_logger().info(f'Cheguei no ponto {self.__current_index}!')
+                self.__current_index += 1
+                return # Sai para processar o próximo ponto na próxima chamada
+
+        except TransformException as ex:
+            self.get_logger().info(f'Aguardando TF: {ex}')
+            return
+
+        # PASSO 2: Publicar para a navegação
+        msg = deepcopy(target_pose)
+        msg.header.stamp = self.get_clock().now().to_msg()
+        self.__pub_goal.publish(msg)
+
+
+def main():
+    r'''Start the node.
+    '''
+    rclpy.init()
+
+    node = ReplayRoute()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()
